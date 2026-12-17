@@ -153,6 +153,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// cells for the draw call.
         cells_rebuilt: bool = false,
 
+        /// BiDi visual cursor column computed while rebuilding the cursor
+        /// row, keyed by the logical cursor position it was computed for.
+        /// Cursor setup runs after all rows are rebuilt, so the remap has
+        /// to be carried over through this field; writing the shader
+        /// uniform from inside rebuildRow is overwritten before it is read.
+        cursor_bidi: ?struct {
+            y: terminal.size.CellCountInt,
+            logical_x: u32,
+            visual_x: u32,
+        } = null,
+
         /// The current GPU uniform values.
         uniforms: shaderpkg.Uniforms,
 
@@ -2511,10 +2522,25 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     break :cursor_color state.colors.foreground;
                 };
 
+                // Visual column for BiDi-reordered rows, carried over from
+                // rebuildRow. Only valid for the exact logical position
+                // it was computed for.
+                const bidi_visual_x: ?u32 = bidi: {
+                    const entry = self.cursor_bidi orelse break :bidi null;
+                    const logical_x: u32 = switch (state.cursor.cell.wide) {
+                        .narrow, .spacer_head, .wide => cursor_vp.x,
+                        .spacer_tail => cursor_vp.x -| 1,
+                    };
+                    if (entry.y != cursor_vp.y or
+                        entry.logical_x != logical_x) break :bidi null;
+                    break :bidi entry.visual_x;
+                };
+
                 self.addCursor(
                     &state.cursor,
                     style,
                     cursor_color,
+                    bidi_visual_x,
                 );
 
                 // If the cursor is visible then we set our uniforms.
@@ -2522,10 +2548,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     const wide = state.cursor.cell.wide;
 
                     self.uniforms.cursor_pos = .{
-                        // If we are a spacer tail of a wide cell, our cursor needs
-                        // to move back one cell. The saturate is to ensure we don't
-                        // overflow but this shouldn't happen with well-formed input.
-                        switch (wide) {
+                        if (bidi_visual_x) |vx|
+                            @intCast(vx)
+                        else switch (wide) {
+                            // If we are a spacer tail of a wide cell, our cursor needs
+                            // to move back one cell. The saturate is to ensure we don't
+                            // overflow but this shouldn't happen with well-formed input.
                             .narrow, .spacer_head, .wide => cursor_vp.x,
                             .spacer_tail => cursor_vp.x -| 1,
                         },
@@ -2647,7 +2675,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 defer row_codepoints.deinit(self.alloc);
 
                 for (cells_raw[0..cells_len]) |c| {
-                    row_codepoints.appendAssumeCapacity(if (c.hasText()) c.codepoint() else 0x20);
+                    // Spacer tails use the 0 sentinel so they are not
+                    // mistaken for real spaces (segment gap detection).
+                    row_codepoints.appendAssumeCapacity(
+                        if (c.wide == .spacer_tail) 0 else if (c.hasText()) c.codepoint() else 0x20,
+                    );
                 }
 
                 var analysis = BiDi.analyzeBidiCodepoints(self.alloc, row_codepoints.items) catch |err| {
@@ -2662,35 +2694,26 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 };
             }
 
-            // Update cursor position to visual coordinates for RTL rows.
-            // When the cursor is inside a reordered region, use the
-            // direct logical_to_visual lookup. When the cursor is past
-            // the RTL block (LTR continuation), place it at the left
-            // edge of the RTL block where the next char would appear.
-            if (logical_to_visual) |l2v| {
-                if (state.cursor.viewport) |cursor_vp| {
+            // Record the cursor's visual column for RTL rows. Cursor
+            // setup runs after every row has been rebuilt (and resets
+            // the cursor uniform), so the remap is carried over in
+            // `cursor_bidi` and applied there. This runs even when the
+            // row has no BiDi map so a stale entry from a previous
+            // frame is replaced by the identity mapping.
+            if (state.cursor.viewport) |cursor_vp| {
+                if (cursor_vp.y == y) {
                     const cursor_logical: u32 = switch (state.cursor.cell.wide) {
                         .narrow, .spacer_head, .wide => cursor_vp.x,
                         .spacer_tail => cursor_vp.x -| 1,
                     };
-                    if (cursor_logical < l2v.len) {
-                        const direct = l2v[cursor_logical];
-                        if (direct != cursor_logical) {
-                            self.uniforms.cursor_pos[0] = @intCast(direct);
-                        } else if (cursor_logical > 0) {
-                            var min_visual: u32 = @intCast(cells_len);
-                            var any_rtl = false;
-                            for (l2v[0..cursor_logical], 0..) |v, logical_i| {
-                                if (v != @as(u32, @intCast(logical_i))) {
-                                    any_rtl = true;
-                                    min_visual = @min(min_visual, v);
-                                }
-                            }
-                            if (any_rtl and min_visual < @as(u32, @intCast(cells_len))) {
-                                self.uniforms.cursor_pos[0] = @intCast(min_visual);
-                            }
-                        }
-                    }
+                    self.cursor_bidi = .{
+                        .y = y,
+                        .logical_x = cursor_logical,
+                        .visual_x = if (logical_to_visual) |l2v|
+                            BiDi.cursorVisualX(l2v, cursor_logical)
+                        else
+                            cursor_logical,
+                    };
                 }
             }
 
@@ -3315,12 +3338,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             cursor_state: *const terminal.RenderState.Cursor,
             cursor_style: renderer.CursorStyle,
             cursor_color: terminal.color.RGB,
+            visual_x_override: ?u32,
         ) void {
             const cursor_vp = cursor_state.viewport orelse return;
 
             // Add the cursor. We render the cursor over the wide character if
             // we're on the wide character tail.
             const wide, const x = cell: {
+                // BiDi-reordered rows: the caller already translated the
+                // logical column (including the spacer-tail adjustment)
+                // to its visual column.
+                if (visual_x_override) |vx| break :cell .{
+                    cursor_state.cell.wide == .wide or
+                        cursor_state.cell.wide == .spacer_tail,
+                    @as(terminal.size.CellCountInt, @intCast(vx)),
+                };
+
                 // The cursor goes over the screen cursor position.
                 if (!cursor_vp.wide_tail) break :cell .{
                     cursor_state.cell.wide == .wide,

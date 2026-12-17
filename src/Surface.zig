@@ -3634,7 +3634,9 @@ fn bidiLogicalX(self: *const Surface, pos: apprt.CursorPos) ?usize {
     var codepoints = std.ArrayList(u32).initCapacity(self.alloc, cells.len) catch return null;
     defer codepoints.deinit(self.alloc);
     for (cells) |c| {
-        codepoints.appendAssumeCapacity(if (c.hasText()) c.codepoint() else 0x20);
+        codepoints.appendAssumeCapacity(
+            if (c.wide == .spacer_tail) 0 else if (c.hasText()) c.codepoint() else 0x20,
+        );
     }
 
     var analysis = BiDi.analyzeBidiCodepoints(self.alloc, codepoints.items) catch return null;

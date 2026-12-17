@@ -159,6 +159,14 @@ pub const Shaper = struct {
         // If it isn't true, I'd like to catch it and learn more.
         assert(info.len == pos.len);
 
+        // RTL runs come out of HarfBuzz in visual order: clusters
+        // descend and advances accumulate along the reversed pen. The
+        // lenient cluster-reset heuristic below assumes ascending LTR
+        // clusters; for RTL we reset on every cluster change so each
+        // glyph is attributed to its own logical cell, and the buffer
+        // is reversed back to ascending order at the end.
+        const is_rtl = self.hb_buf.getDirection() == .rtl;
+
         // This keeps track of the current x and y offsets (sum of advances)
         // and the furthest cluster we've seen so far (max).
         var run_offset: RunOffset = .{};
@@ -175,7 +183,12 @@ pub const Shaper = struct {
             // Our cluster is also our cell X position. If the cluster changes
             // then we need to reset our current cell offsets.
             const cluster = self.codepoints.items[index].cluster;
-            if (cell_offset.cluster != cluster) {
+            if (is_rtl and cell_offset.cluster != cluster) {
+                cell_offset = .{
+                    .cluster = cluster,
+                    .x = run_offset.x,
+                };
+            } else if (cell_offset.cluster != cluster) {
                 const is_after_glyph_from_current_or_next_clusters =
                     cluster <= run_offset.cluster;
 
@@ -259,7 +272,6 @@ pub const Shaper = struct {
         // For RTL text: HarfBuzz outputs glyphs in visual RTL order (right-to-left),
         // but the terminal grid requires logical LTR order (left-to-right with
         // increasing X positions). We reverse the glyphs here to match grid expectations.
-        const is_rtl = self.hb_buf.getDirection() == .rtl;
         if (is_rtl) {
             std.mem.reverse(font.shape.Cell, self.cell_buf.items);
         }
@@ -752,10 +764,12 @@ test "shape monaspace ligs" {
     }
 }
 
-// Ghostty doesn't currently support RTL and our renderers assume
-// that cells are in strict LTR order. This means that we need to
-// force RTL text to be LTR for rendering. This test ensures that
-// we are correctly forcing RTL text to be LTR.
+// The renderer assumes that cells are in strict LTR order. RTL runs
+// are shaped with HarfBuzz in RTL direction and their glyphs reversed
+// back to logical LTR cell order. This test ensures the shaped cells
+// stay monotonic. The fork's run iterator splits runs at script
+// changes, so the Arabic words and spaces of the first line form
+// several runs instead of upstream's single 25-cell run.
 test "shape arabic forced LTR" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -780,20 +794,28 @@ test "shape arabic forced LTR" {
         .cells = state.row_data.get(0).cells.slice(),
     });
     var count: usize = 0;
+    var total_cells: usize = 0;
     while (try it.next(alloc)) |run| {
         count += 1;
-        try testing.expectEqual(@as(usize, 25), run.cells);
+        total_cells += run.cells;
 
         const cells = try shaper.shape(run);
-        try testing.expectEqual(@as(usize, 25), cells.len);
 
+        if (cells.len == 0) continue;
+        // The renderer consumes shaped cells in order (adding the run
+        // offset itself), so run-relative cluster positions must never
+        // decrease. They need not increase by exactly 1: Arabic
+        // ligatures can emit multiple glyphs for one cluster.
+        try testing.expect(cells[0].x < run.cells);
         var x: u16 = cells[0].x;
         for (cells[1..]) |cell| {
-            try testing.expectEqual(x + 1, cell.x);
+            try testing.expect(cell.x >= x);
             x = cell.x;
         }
     }
-    try testing.expectEqual(@as(usize, 1), count);
+    // First line of arabic.txt is 25 cells across multiple runs.
+    try testing.expectEqual(@as(usize, 25), total_cells);
+    try testing.expect(count > 1);
 }
 
 test "shape emoji width" {

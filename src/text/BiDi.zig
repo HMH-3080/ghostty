@@ -214,43 +214,59 @@ pub fn reorderVisualEx(
     return reorderVisualCodepoints(allocator, codepoints.items, analysis);
 }
 
-pub fn reorderVisualCodepoints(
+/// Hard segment separators: box-drawing and block-element characters
+/// (panel borders drawn by TUIs) and tabs never move and always split
+/// independent spans of a row from each other.
+fn isHardSeparator(cp: u32) bool {
+    return (cp >= 0x2500 and cp <= 0x259F) or cp == 0x09;
+}
+
+fn endsWithSentencePunctuation(segment: []const u32) bool {
+    var i = segment.len;
+    while (i > 0) {
+        i -= 1;
+        const cp = segment[i];
+        if (cp == 0) continue; // wide-cell spacer sentinel
+        return switch (cp) {
+            '.', '!', '?', ':', ';', 0x061F, 0x061B => true,
+            else => false,
+        };
+    }
+    return false;
+}
+
+/// Reorder one span of cells in place. Leading LTR prefix cells (line
+/// numbers, prompts, labels such as "CONTROL:") stay fixed at the left of
+/// the span; everything after the first strong RTL character is analysed
+/// as a forced RTL paragraph so mixed Arabic/English sentences read
+/// right-to-left even when they start with Latin text. Trailing spaces
+/// stay fixed at the right of the span instead of pushing the text to
+/// the terminal edge.
+fn reorderSegmentInto(
     allocator: Allocator,
-    codepoints: []const u32,
-    analysis: *const AnalysisResult,
-) ![]u32 {
-    if (comptime !build_options.fribidi) {
-        _ = analysis.paragraph_level;
-        return identityMap(allocator, codepoints.len);
-    }
-    if (codepoints.len == 0) return identityMap(allocator, 0);
+    segment: []const u32,
+    out: []u32,
+    base: usize,
+) !void {
+    std.debug.assert(segment.len == out.len);
+    for (out, 0..) |*entry, i| entry.* = @intCast(base + i);
+    if (segment.len == 0) return;
 
-    // Keep any leading LTR prefix (line numbers, prompts, labels such as
-    // "CONTROL:") at the left edge. Everything after the first RTL character
-    // is analysed as a forced RTL paragraph so mixed Arabic/English sentences
-    // are always read right-to-left, even when they start with Latin text.
     var prefix_len: usize = 0;
-    while (prefix_len < codepoints.len) : (prefix_len += 1) {
-        if (isStrongRtlCodepoint(codepoints[prefix_len]) orelse false) break;
+    while (prefix_len < segment.len) : (prefix_len += 1) {
+        if (isStrongRtlCodepoint(segment[prefix_len]) orelse false) break;
     }
-    if (prefix_len == codepoints.len) {
-        // No RTL character: an LTR row needs no visual reordering.
-        return identityMap(allocator, codepoints.len);
-    }
+    if (prefix_len == segment.len) return;
 
-    // When there is an LTR prefix, keep the trailing padding spaces fixed at
-    // the right edge and reorder only the text span. Otherwise the RTL text is
-    // pushed all the way to the right margin, leaving a large gap after the
-    // prefix. Rows without a prefix keep the usual RTL right alignment.
-    var suffix_end: usize = codepoints.len;
-    if (prefix_len > 0) {
-        var end = codepoints.len;
-        while (end > prefix_len and (codepoints[end - 1] == 0x20 or codepoints[end - 1] == 0)) end -= 1;
-        if (end > prefix_len) suffix_end = end;
+    var suffix_end = segment.len;
+    while (suffix_end > prefix_len and
+        (segment[suffix_end - 1] == 0x20 or segment[suffix_end - 1] == 0))
+    {
+        suffix_end -= 1;
     }
-    if (suffix_end == prefix_len) return identityMap(allocator, codepoints.len);
+    if (suffix_end == prefix_len) return;
 
-    const suffix = codepoints[prefix_len..suffix_end];
+    const suffix = segment[prefix_len..suffix_end];
 
     const bidi_types = try allocator.alloc(c.FriBidiCharType, suffix.len);
     defer allocator.free(bidi_types);
@@ -293,16 +309,101 @@ pub fn reorderVisualCodepoints(
         map.ptr,
     );
 
+    for (map, 0..) |logical_index, visual_index| {
+        out[prefix_len + @as(usize, @intCast(logical_index))] =
+            @intCast(base + prefix_len + @as(usize, @intCast(visual_index)));
+    }
+}
+
+/// Build the logical-to-visual column map for a full terminal row.
+///
+/// The row is split into independent spans before reordering: hard
+/// separators (box-drawing borders, tabs) and gaps of two or more spaces
+/// (column gaps between panes/widgets, unless the gap follows sentence
+/// punctuation) end a span. Each span is reordered in place, so text
+/// keeps the columns the application placed it in and can no longer be
+/// pushed across panel borders or into neighbouring panes the way a
+/// single whole-row RTL paragraph did. Separator and gap cells map to
+/// themselves. Note this means a pure-Arabic line in a shell is no
+/// longer right-aligned to the terminal edge; it reads RTL in place.
+pub fn reorderVisualCodepoints(
+    allocator: Allocator,
+    codepoints: []const u32,
+    analysis: *const AnalysisResult,
+) ![]u32 {
+    if (comptime !build_options.fribidi) {
+        _ = analysis.paragraph_level;
+        return identityMap(allocator, codepoints.len);
+    }
+    if (codepoints.len == 0) return identityMap(allocator, 0);
+
     const logical_to_visual = try allocator.alloc(u32, codepoints.len);
     errdefer allocator.free(logical_to_visual);
-    for (0..prefix_len) |i| logical_to_visual[i] = @intCast(i);
-    for (map, 0..) |logical_index, visual_index| {
-        logical_to_visual[prefix_len + @as(usize, @intCast(logical_index))] =
-            @intCast(prefix_len + @as(usize, @intCast(visual_index)));
+    for (logical_to_visual, 0..) |*entry, i| entry.* = @intCast(i);
+
+    var seg_start: usize = 0;
+    while (seg_start < codepoints.len) {
+        const first = codepoints[seg_start];
+        if (first == 0x20 or isHardSeparator(first)) {
+            seg_start += 1;
+            continue;
+        }
+
+        var seg_end = seg_start + 1;
+        while (seg_end < codepoints.len) {
+            const cp = codepoints[seg_end];
+            if (isHardSeparator(cp)) break;
+            if (cp == 0x20) {
+                var run_end = seg_end + 1;
+                while (run_end < codepoints.len and
+                    codepoints[run_end] == 0x20) : (run_end += 1)
+                {}
+                if (run_end >= codepoints.len) break;
+                if (run_end - seg_end >= 2 and
+                    !endsWithSentencePunctuation(codepoints[seg_start..seg_end]))
+                {
+                    break;
+                }
+                seg_end = run_end;
+                continue;
+            }
+            seg_end += 1;
+        }
+
+        try reorderSegmentInto(
+            allocator,
+            codepoints[seg_start..seg_end],
+            logical_to_visual[seg_start..seg_end],
+            seg_start,
+        );
+        seg_start = seg_end;
     }
-    for (suffix_end..codepoints.len) |i| logical_to_visual[i] = @intCast(i);
 
     return logical_to_visual;
+}
+
+/// Map a logical cursor column to its visual column for a reordered row.
+///
+/// A cursor over a reordered cell maps directly. A cursor over an
+/// identity-mapped cell just past a reordered run is the insertion point
+/// after that run: after an RTL run it is the empty cell immediately
+/// left of the run's visual start; after an LTR run (descending logical
+/// order placed within an RTL segment) it is the cell immediately right
+/// of the run's last visual cell. The run direction is read from the
+/// visual step between the previous two logical cells.
+pub fn cursorVisualX(map: []const u32, cursor_logical: u32) u32 {
+    if (cursor_logical >= map.len) return cursor_logical;
+    const direct = map[cursor_logical];
+    if (direct != cursor_logical) return direct;
+    if (cursor_logical == 0) return direct;
+    const prev = cursor_logical - 1;
+    const prev_visual = map[prev];
+    if (prev_visual == prev) return direct;
+    if (cursor_logical >= 2 and map[prev - 1] + 1 == prev_visual) {
+        // Ascending visual step: prev is the last char of an LTR run.
+        return if (prev_visual + 1 < map.len) prev_visual + 1 else prev_visual;
+    }
+    return if (prev_visual > 0) prev_visual - 1 else prev_visual;
 }
 
 pub fn getBaseDirection(text: []const u8) !Level {
@@ -396,7 +497,7 @@ test "analyze bidi: arabic text" {
 }
 
 fn testCodepoints(allocator: Allocator, text: []const u8) ![]u32 {
-    var list = std.ArrayList(u32).init(allocator);
+    var list: std.ArrayList(u32) = .empty;
     errdefer list.deinit(allocator);
     var view = try std.unicode.Utf8View.init(text);
     var iter = view.iterator();
@@ -407,7 +508,7 @@ fn testCodepoints(allocator: Allocator, text: []const u8) ![]u32 {
 test "reorder: latin prefix stays left, arabic suffix is RTL" {
     // "1: أنا" — the number and colon must stay at the left, the Arabic
     // word is laid out right-to-left after the prefix.
-    const cps = try testCodepoints(std.testing.allocator, "1: \xd9\xa3\xd9\x86\xd8\xa7");
+    const cps = try testCodepoints(std.testing.allocator, "1: \xd8\xa3\xd9\x86\xd8\xa7");
     defer std.testing.allocator.free(cps);
     var analysis = try analyzeBidiCodepoints(std.testing.allocator, cps);
     defer analysis.deinit();
@@ -426,7 +527,7 @@ test "reorder: latin prefix stays left, arabic suffix is RTL" {
 test "reorder: trailing padding stays right for prefixed rows" {
     // "1: أنا   " — the spaces after the text must not push the Arabic
     // sentence to the right margin.
-    const cps = try testCodepoints(std.testing.allocator, "1: \xd9\xa3\xd9\x86\xd8\xa7   ");
+    const cps = try testCodepoints(std.testing.allocator, "1: \xd8\xa3\xd9\x86\xd8\xa7   ");
     defer std.testing.allocator.free(cps);
     var analysis = try analyzeBidiCodepoints(std.testing.allocator, cps);
     defer analysis.deinit();
@@ -455,4 +556,99 @@ test "reorder: ltr-only row is identity" {
     defer std.testing.allocator.free(map);
 
     for (cps, 0..) |_, i| try std.testing.expectEqual(@as(u32, @intCast(i)), map[i]);
+}
+
+test "reorder: box borders stay fixed, span reorders between them" {
+    // "│ أنا │" — both borders are hard separators and must not move into
+    // the text span.
+    const cps = try testCodepoints(std.testing.allocator, "\xe2\x94\x82 \xd8\xa3\xd9\x86\xd8\xa7 \xe2\x94\x82");
+    defer std.testing.allocator.free(cps);
+    var analysis = try analyzeBidiCodepoints(std.testing.allocator, cps);
+    defer analysis.deinit();
+
+    const map = try reorderVisualCodepoints(std.testing.allocator, cps, &analysis);
+    defer std.testing.allocator.free(map);
+
+    try std.testing.expectEqual(@as(u32, 0), map[0]);
+    try std.testing.expectEqual(@as(u32, 6), map[6]);
+    try std.testing.expectEqual(@as(u32, 4), map[2]);
+    try std.testing.expectEqual(@as(u32, 2), map[4]);
+}
+
+test "reorder: wide column gap keeps spans separate" {
+    // Arabic span, 4-space column gap, English span: each span stays in
+    // its own columns.
+    const cps = try testCodepoints(
+        std.testing.allocator,
+        "\xd8\xa3\xd9\x86\xd8\xa7 \xd9\x87\xd9\x86\xd8\xa7    Connected",
+    );
+    defer std.testing.allocator.free(cps);
+    var analysis = try analyzeBidiCodepoints(std.testing.allocator, cps);
+    defer analysis.deinit();
+
+    const map = try reorderVisualCodepoints(std.testing.allocator, cps, &analysis);
+    defer std.testing.allocator.free(map);
+
+    try std.testing.expectEqual(@as(usize, 20), cps.len);
+    try std.testing.expectEqual(@as(u32, 6), map[0]);
+    try std.testing.expectEqual(@as(u32, 0), map[6]);
+    try std.testing.expectEqual(@as(u32, 11), map[11]);
+    try std.testing.expectEqual(@as(u32, 19), map[19]);
+}
+
+test "reorder: pure arabic with trailing padding stays in place" {
+    // "أنا   " — trailing padding must not push the text to the row end.
+    const cps = try testCodepoints(std.testing.allocator, "\xd8\xa3\xd9\x86\xd8\xa7   ");
+    defer std.testing.allocator.free(cps);
+    var analysis = try analyzeBidiCodepoints(std.testing.allocator, cps);
+    defer analysis.deinit();
+
+    const map = try reorderVisualCodepoints(std.testing.allocator, cps, &analysis);
+    defer std.testing.allocator.free(map);
+
+    try std.testing.expectEqual(@as(u32, 2), map[0]);
+    try std.testing.expectEqual(@as(u32, 0), map[2]);
+    try std.testing.expectEqual(@as(u32, 3), map[3]);
+    try std.testing.expectEqual(@as(u32, 5), map[5]);
+}
+
+test "reorder: double space after sentence punctuation stays one span" {
+    // "أنا بخير؟  الحمد لله" — the double space after ؟ is sentence
+    // spacing, not a column gap, so the whole sentence is one RTL span
+    // and the first logical char lands at the far visual end.
+    const cps = try testCodepoints(
+        std.testing.allocator,
+        "\xd8\xa3\xd9\x86\xd8\xa7 \xd8\xa8\xd8\xae\xd9\x8a\xd8\xb1\xd8\x9f  \xd8\xa7\xd9\x84\xd8\xad\xd9\x85\xd8\xaf \xd9\x84\xd9\x84\xd9\x87",
+    );
+    defer std.testing.allocator.free(cps);
+    var analysis = try analyzeBidiCodepoints(std.testing.allocator, cps);
+    defer analysis.deinit();
+
+    const map = try reorderVisualCodepoints(std.testing.allocator, cps, &analysis);
+    defer std.testing.allocator.free(map);
+
+    try std.testing.expectEqual(@as(usize, 20), cps.len);
+    try std.testing.expectEqual(@as(u32, 19), map[0]);
+}
+
+test "cursorVisualX: insertion point after RTL run" {
+    // Map for "1: أنا" padded with identity cells to width 10.
+    const map = [_]u32{ 0, 1, 2, 5, 4, 3, 6, 7, 8, 9 };
+    // Cursor over a reordered cell maps directly.
+    try std.testing.expectEqual(@as(u32, 5), cursorVisualX(&map, 3));
+    // Cursor in the empty cell after the text: left of the run.
+    try std.testing.expectEqual(@as(u32, 2), cursorVisualX(&map, 6));
+    // Cursor over an LTR prefix cell is unchanged.
+    try std.testing.expectEqual(@as(u32, 0), cursorVisualX(&map, 0));
+    try std.testing.expectEqual(@as(u32, 2), cursorVisualX(&map, 2));
+    // Cursor far past the text stays where the app put it.
+    try std.testing.expectEqual(@as(u32, 9), cursorVisualX(&map, 9));
+}
+
+test "cursorVisualX: insertion point after LTR tail" {
+    // Arabic run reversed to the left, LTR tail ascending after it,
+    // identity padding. Cursor after the last LTR char (index 8)
+    // is the cell right after that char, not one left of it.
+    const map = [_]u32{ 3, 2, 1, 0, 4, 5, 6, 7, 8, 9 };
+    try std.testing.expectEqual(@as(u32, 8), cursorVisualX(&map, 8));
 }

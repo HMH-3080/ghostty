@@ -205,7 +205,12 @@ pub const RunIterator = struct {
             // such as a skin-tone emoji is fine, but hovering over the
             // joiners will show the joiners allowing you to modify the
             // emoji.
-            if (!cell.hasGrapheme()) {
+            if (!cell.hasGrapheme() and
+                !BiDi.isRtlScript(BiDi.detectScript(cell.codepoint())))
+            {
+                // RTL-script cells never break the run at the cursor:
+                // the cursor is drawn as an overlay, and splitting the
+                // run would disconnect the joined letters around it.
                 if (self.opts.cursor_x) |cursor_x| {
                     // Exactly: self.i is the cursor and we iterated once. This
                     // means that we started exactly at the cursor and did at
