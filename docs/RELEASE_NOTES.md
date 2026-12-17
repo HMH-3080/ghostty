@@ -32,6 +32,10 @@ Based on [commandlinetips/ghostty](https://github.com/commandlinetips/ghostty)
 - Fixed the BiDi unit tests, which never compiled (`ArrayList.init`
   removed in Zig 0.15.2, and a wrong UTF-8 escape for أ in the test
   strings).
+- **Bracket mirroring (UAX #9 L4)**: brackets at odd embedding levels
+  now render with their mirrored glyph (`(`/`)`, `[`/`]`, `{`/`}`,
+  `<`/`>`), instead of keeping the logical glyph shape at the visually
+  reordered position, which showed `)(`, `][`, `}{` in RTL text.
 
 ## What's new in rtl.5
 
