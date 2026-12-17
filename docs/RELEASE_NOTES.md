@@ -9,6 +9,30 @@ Based on [commandlinetips/ghostty](https://github.com/commandlinetips/ghostty)
 (commit `653cae7`), which in turn forks
 [ghostty-org/ghostty](https://github.com/ghostty-org/ghostty) `1.3.2-dev`.
 
+## Unreleased (after rtl.5) — TUI layout fixes
+
+- **Per-span BiDi**: a terminal row is no longer treated as one RTL
+  paragraph. Box-drawing borders, tabs, and column gaps (2+ spaces,
+  unless after sentence punctuation) split the row into independent
+  spans that are reordered in place. Arabic text in TUIs such as
+  opencode no longer crosses panel borders or shifts into neighbouring
+  panes, and bordered messages keep their right border. Trade-off:
+  pure-Arabic shell lines are no longer pushed to the right margin;
+  they read RTL in place at their span.
+- **Cursor fix (finally effective)**: the visual cursor remap was
+  written during row rebuild and then overwritten by cursor setup, so
+  it never took effect. The visual column is now carried to cursor
+  rendering keyed by logical position, including the insertion point
+  after an RTL run. Shaping runs are no longer split at the cursor
+  inside Arabic/Hebrew text, so letters stay joined around the caret.
+- **HarfBuzz RTL glyph attribution fix**: descending RTL clusters
+  collapsed every glyph of a run onto the first cluster cell. Each
+  glyph is now attributed to its own logical cell before the buffer is
+  reversed to ascending order.
+- Fixed the BiDi unit tests, which never compiled (`ArrayList.init`
+  removed in Zig 0.15.2, and a wrong UTF-8 escape for أ in the test
+  strings).
+
 ## What's new in rtl.5
 
 - **TUI cells with grapheme clusters** (`codepoint_grapheme`) are now included
@@ -94,8 +118,8 @@ Full instructions: [docs/INSTALL.md](../docs/INSTALL.md).
 
 | Line | Paragraph direction | Display |
 | --- | --- | --- |
-| `السلام عليكم، كيف حالك اليوم؟` | RTL | right-aligned, reads RTL |
-| `أنا أستخدم Ghostty على Linux` | RTL | starts right, `Ghostty`/`Linux` stay LTR |
+| `السلام عليكم، كيف حالك اليوم؟` | RTL | reads RTL in place (not pushed to the right edge) |
+| `أنا أستخدم Ghostty على Linux` | RTL | reads RTL in place, `Ghostty`/`Linux` stay LTR |
 | `1: أنا أستخدم Ghostty على Linux` | RTL after the prefix | `1:` stays left, sentence reads RTL |
 | `CONTROL: أنا اسمي محمد` | RTL after the prefix | `CONTROL:` stays left, Arabic reads RTL |
 
@@ -121,6 +145,9 @@ TokyoNight palette and Windows Terminal-style keybindings are documented in
 
 ## Known limitations
 
+- Span splitting is heuristic: a run of 2+ spaces after a word that is not
+  sentence punctuation ends the span (column-gap detection), and widgets
+  separated by a single space (some tab bars) still share a span.
 - Mouse selection across RTL text is still imperfect: dragging across mixed
   runs can be off by a cell.
 - Some Arabic diacritics (tashkeel) can detach from the base letter
