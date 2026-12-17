@@ -84,6 +84,13 @@ pub const RunOptions = struct {
     /// null.
     cursor_x: ?usize = null,
 
+    /// Per-cell draw codepoints overriding the cell codepoint when
+    /// shaping. Used for UAX #9 bracket mirroring: cells whose glyph
+    /// must be the mirrored counterpart of the logical codepoint.
+    /// Indexed by absolute cell x within the row; shorter entries
+    /// fall back to the cell codepoint.
+    bidi_mirror_codepoints: ?[]const u32 = null,
+
     /// Apply the font break configuration to the run.
     pub fn applyBreakConfig(
         self: *RunOptions,

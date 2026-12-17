@@ -292,10 +292,20 @@ pub const RunIterator = struct {
                 continue;
             }
 
-            // Add all the codepoints for our grapheme
+            // Add all the codepoints for our grapheme. The primary
+            // codepoint may be overridden by the BiDi mirror table
+            // (UAX #9 L4 bracket mirroring) for this cell.
+            const primary_cp: u32 = primary: {
+                const cp = cell.codepoint();
+                if (cp == 0) break :primary ' ';
+                if (self.opts.bidi_mirror_codepoints) |mc| {
+                    if (j < mc.len) break :primary mc[j];
+                }
+                break :primary cp;
+            };
             try self.addCodepoint(
                 &hasher,
-                if (cell.codepoint() == 0) ' ' else cell.codepoint(),
+                primary_cp,
                 @intCast(cluster),
             );
             if (cell.hasGrapheme()) {

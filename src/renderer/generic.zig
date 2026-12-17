@@ -2659,6 +2659,10 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Pre-calculate BiDi visual mapping for this row
             var logical_to_visual: ?[]u32 = null;
             defer if (logical_to_visual) |ltv| self.alloc.free(ltv);
+            // Per-cell draw codepoints with UAX #9 mirrored brackets
+            // substituted; consumed by the shaper via RunOptions.
+            var mirrored_codepoints: ?[]u32 = null;
+            defer if (mirrored_codepoints) |mc| self.alloc.free(mc);
             if (state.cols > 0) bidi: {
                 var has_complex = false;
                 for (cells_raw[0..cells_len]) |c| {
@@ -2688,10 +2692,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 };
                 defer analysis.deinit();
 
-                logical_to_visual = BiDi.reorderVisualCodepoints(self.alloc, row_codepoints.items, &analysis) catch |err| {
+                const draw_buf = self.alloc.alloc(u32, cells_len) catch |err| {
+                    log.warn("bidi mirror buffer alloc failed err={}", .{err});
+                    break :bidi;
+                };
+
+                logical_to_visual = BiDi.reorderVisualCodepointsEx(self.alloc, row_codepoints.items, &analysis, draw_buf) catch |err| {
+                    self.alloc.free(draw_buf);
                     log.warn("bidi reorder failed err={}", .{err});
                     break :bidi;
                 };
+                mirrored_codepoints = draw_buf;
             }
 
             // Record the cursor's visual column for RTL rows. Cursor
@@ -2751,6 +2762,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 .grid = self.font_grid,
                 .cells = cells_slice,
                 .selection = if (selection) |s| s else null,
+                .bidi_mirror_codepoints = mirrored_codepoints,
 
                 // We want to do font shaping as long as the cursor is
                 // visible on this viewport.

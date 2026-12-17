@@ -247,9 +247,14 @@ fn reorderSegmentInto(
     segment: []const u32,
     out: []u32,
     base: usize,
+    out_draw_codepoints: ?[]u32,
 ) !void {
     std.debug.assert(segment.len == out.len);
     for (out, 0..) |*entry, i| entry.* = @intCast(base + i);
+    if (out_draw_codepoints) |od| {
+        std.debug.assert(segment.len == od.len);
+        @memcpy(od, segment);
+    }
     if (segment.len == 0) return;
 
     var prefix_len: usize = 0;
@@ -313,6 +318,44 @@ fn reorderSegmentInto(
         out[prefix_len + @as(usize, @intCast(logical_index))] =
             @intCast(base + prefix_len + @as(usize, @intCast(visual_index)));
     }
+
+    // UAX #9 L4 mirroring: a bracket's glyph must be replaced by its
+    // mirrored counterpart when its resolved embedding level is odd.
+    // Levels are computed for the whole segment as an RTL paragraph,
+    // matching the paragraph the reorder above emulates.
+    if (out_draw_codepoints) |od| {
+        const seg_types = try allocator.alloc(c.FriBidiCharType, segment.len);
+        defer allocator.free(seg_types);
+        c.fribidi_get_bidi_types(segment.ptr, @intCast(segment.len), seg_types.ptr);
+
+        const seg_brackets = try allocator.alloc(c.FriBidiBracketType, segment.len);
+        defer allocator.free(seg_brackets);
+        c.fribidi_get_bracket_types(
+            segment.ptr,
+            @intCast(segment.len),
+            seg_types.ptr,
+            seg_brackets.ptr,
+        );
+
+        const seg_levels = try allocator.alloc(c.FriBidiLevel, segment.len);
+        defer allocator.free(seg_levels);
+        var seg_par: c.FriBidiParType = c.FRIBIDI_PAR_RTL;
+        _ = c.fribidi_get_par_embedding_levels_ex(
+            seg_types.ptr,
+            seg_brackets.ptr,
+            @intCast(segment.len),
+            &seg_par,
+            seg_levels.ptr,
+        );
+
+        for (segment, 0..) |cp, i| {
+            if (seg_levels[i] & 1 == 0) continue;
+            var mirrored: c.FriBidiChar = 0;
+            if (c.fribidi_get_mirror_char(cp, &mirrored) != 0) {
+                od[i] = mirrored;
+            }
+        }
+    }
 }
 
 /// Build the logical-to-visual column map for a full terminal row.
@@ -331,9 +374,32 @@ pub fn reorderVisualCodepoints(
     codepoints: []const u32,
     analysis: *const AnalysisResult,
 ) ![]u32 {
+    return reorderVisualCodepointsEx(allocator, codepoints, analysis, null);
+}
+
+/// Like `reorderVisualCodepoints`, but when `out_draw_codepoints` is
+/// non-null (same length as `codepoints`) it is filled with the
+/// codepoint to draw for each logical cell: the original codepoint,
+/// except brackets at odd embedding levels, which are replaced by
+/// their mirrored counterparts per UAX #9 L4. The shaper must shape
+/// these codepoints for bracket glyphs to display correctly.
+pub fn reorderVisualCodepointsEx(
+    allocator: Allocator,
+    codepoints: []const u32,
+    analysis: *const AnalysisResult,
+    out_draw_codepoints: ?[]u32,
+) ![]u32 {
     if (comptime !build_options.fribidi) {
         _ = analysis.paragraph_level;
+        if (out_draw_codepoints) |od| {
+            std.debug.assert(codepoints.len == od.len);
+            @memcpy(od, codepoints);
+        }
         return identityMap(allocator, codepoints.len);
+    }
+    if (out_draw_codepoints) |od| {
+        std.debug.assert(codepoints.len == od.len);
+        @memcpy(od, codepoints);
     }
     if (codepoints.len == 0) return identityMap(allocator, 0);
 
@@ -375,6 +441,7 @@ pub fn reorderVisualCodepoints(
             codepoints[seg_start..seg_end],
             logical_to_visual[seg_start..seg_end],
             seg_start,
+            if (out_draw_codepoints) |od| od[seg_start..seg_end] else null,
         );
         seg_start = seg_end;
     }
@@ -651,4 +718,59 @@ test "cursorVisualX: insertion point after LTR tail" {
     // is the cell right after that char, not one left of it.
     const map = [_]u32{ 3, 2, 1, 0, 4, 5, 6, 7, 8, 9 };
     try std.testing.expectEqual(@as(u32, 8), cursorVisualX(&map, 8));
+}
+
+test "mirror: brackets around RTL text swap glyphs" {
+    // "(مرحبا)" in an RTL paragraph: both brackets sit at odd
+    // embedding levels, so the drawn glyphs must be mirrored.
+    const cps = try testCodepoints(std.testing.allocator, "(\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7)");
+    defer std.testing.allocator.free(cps);
+    var analysis = try analyzeBidiCodepoints(std.testing.allocator, cps);
+    defer analysis.deinit();
+
+    const draw = try std.testing.allocator.alloc(u32, cps.len);
+    defer std.testing.allocator.free(draw);
+    const map = try reorderVisualCodepointsEx(std.testing.allocator, cps, &analysis, draw);
+    defer std.testing.allocator.free(map);
+
+    try std.testing.expectEqual(@as(u32, ')'), draw[0]);
+    try std.testing.expectEqual(@as(u32, '('), draw[cps.len - 1]);
+    // Non-bracket codepoints pass through unchanged.
+    try std.testing.expectEqual(cps[1], draw[1]);
+}
+
+test "mirror: brackets around LTR island in RTL sentence swap glyphs" {
+    // "أنا (test) هنا" — the parens around the Latin word take the
+    // paragraph (odd) level, so they mirror.
+    const cps = try testCodepoints(
+        std.testing.allocator,
+        "\xd8\xa3\xd9\x86\xd8\xa7 (test) \xd9\x87\xd9\x86\xd8\xa7",
+    );
+    defer std.testing.allocator.free(cps);
+    var analysis = try analyzeBidiCodepoints(std.testing.allocator, cps);
+    defer analysis.deinit();
+
+    const draw = try std.testing.allocator.alloc(u32, cps.len);
+    defer std.testing.allocator.free(draw);
+    const map = try reorderVisualCodepointsEx(std.testing.allocator, cps, &analysis, draw);
+    defer std.testing.allocator.free(map);
+
+    const open_idx: usize = 4; // space at 3, '(' at 4
+    try std.testing.expectEqual(@as(u32, ')'), draw[open_idx]);
+    try std.testing.expectEqual(@as(u32, '('), draw[open_idx + 5]);
+    try std.testing.expectEqual(@as(u32, 't'), draw[open_idx + 1]);
+}
+
+test "mirror: brackets in LTR-only text are unchanged" {
+    const cps = try testCodepoints(std.testing.allocator, "hello (test) [x]");
+    defer std.testing.allocator.free(cps);
+    var analysis = try analyzeBidiCodepoints(std.testing.allocator, cps);
+    defer analysis.deinit();
+
+    const draw = try std.testing.allocator.alloc(u32, cps.len);
+    defer std.testing.allocator.free(draw);
+    const map = try reorderVisualCodepointsEx(std.testing.allocator, cps, &analysis, draw);
+    defer std.testing.allocator.free(map);
+
+    try std.testing.expectEqualSlices(u32, cps, draw);
 }
